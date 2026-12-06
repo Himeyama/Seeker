@@ -1,0 +1,8 @@
+bin/
+obj/
+.dotnet/
+.dotnet*/
+.uv-cache/
+captures/
+installer/output/
+installer/*.log
