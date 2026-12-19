@@ -31,6 +31,8 @@ public sealed partial class MainWindow : Window
     SearchProgress? progress;
     Stopwatch? searchWatch;
     CancellationTokenSource? searchCancellation;
+    FileIndex? fileIndex;
+    bool indexing;
     string sortColumn = "";
     bool ascending = true;
     sealed class SearchProgress
@@ -60,6 +62,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Closed += ClosePreview;
         string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
         if (File.Exists(iconPath)) AppWindow.SetIcon(iconPath);
         ((ColumnWidths)Application.Current.Resources["ColumnWidths"]).Load();
@@ -77,6 +80,43 @@ public sealed partial class MainWindow : Window
         statusTimer.Tick += (_, _) => { statusTimer.Stop(); StatusText.Text = ""; };
         progressTimer.Tick += (_, _) => UpdateProgress(true);
         Results.DoubleTapped += Results_DoubleTapped;
+        _ = LoadIndexAsync();
+    }
+
+    async Task LoadIndexAsync()
+    {
+        IndexButton.IsEnabled = false; SearchButton.IsEnabled = false;
+        try { fileIndex = await Task.Run(FileIndex.Load); ShowIndexDate(); }
+        catch (Exception ex) { Status("インデックスを読み込めません: " + ex.Message, true); }
+        finally { IndexButton.IsEnabled = true; SearchButton.IsEnabled = true; }
+    }
+    void ShowIndexDate() => IndexDate.Text = fileIndex is null ? "未作成" : $"{fileIndex.Created:yyyy/MM/dd HH:mm:ss}\n{fileIndex.Root}";
+    static string ExclusionSignature(IEnumerable<string> rules, IEnumerable<string> names) =>
+        System.Text.Json.JsonSerializer.Serialize(new[] { rules.Select(x => x.ToUpperInvariant()).OrderBy(x => x, StringComparer.Ordinal).ToArray(), names.Select(x => x.ToUpperInvariant()).OrderBy(x => x, StringComparer.Ordinal).ToArray() });
+
+    async void Index_Click(object sender, RoutedEventArgs e)
+    {
+        if (indexing) { searchCancellation?.Cancel(); return; }
+        if (searchCancellation is not null) return;
+        string root = RootPath.Text.Trim().Trim('"');
+        if (!Directory.Exists(root)) { Status("検索フォルダーを指定してください。", true); return; }
+        string[] ruleValues = ExcludedList.Items.OfType<ListViewItem>().Select(x => (string)x.Tag).ToArray();
+        ExclusionRule[] rules = ruleValues.Select(x => new ExclusionRule(x)).ToArray();
+        HashSet<string> names = new(presetChecks.Where(x => x.IsChecked == true).Select(x => (string)x.Content), StringComparer.OrdinalIgnoreCase);
+        string exclusions = ExclusionSignature(ruleValues, names);
+        CancellationTokenSource cancellation = new(); searchCancellation = cancellation; indexing = true;
+        SearchButton.IsEnabled = false; IndexButton.Content = "作成をキャンセル";
+        SearchProgress current = new(); progress = current; searchWatch = Stopwatch.StartNew(); spinnerIndex = 0;
+        statusTimer.Stop(); progressTimer.Start(); UpdateProgress(true);
+        try
+        {
+            var result = await Task.Run(() => FileIndex.Create(root, exclusions, rules, names, cancellation.Token, location => { Volatile.Write(ref current.Location, location); Interlocked.Increment(ref current.Folders); }));
+            fileIndex = result.Index; ShowIndexDate(); ProgressState.Text = "インデックス作成完了";
+            Status($"インデックス作成完了: {fileIndex.Files.Count:N0} 件" + (result.Skipped > 0 ? $"  読み取れなかった項目: {result.Skipped:N0} 件" : ""), result.Skipped > 0);
+        }
+        catch (OperationCanceledException) { ProgressState.Text = "キャンセル"; Status("インデックス作成をキャンセルしました。"); }
+        catch (Exception ex) { ProgressState.Text = "エラー"; Status("インデックスを作成できません: " + ex.Message, true); }
+        finally { progressTimer.Stop(); searchWatch.Stop(); UpdateProgress(false); searchCancellation = null; cancellation.Dispose(); indexing = false; IndexButton.Content = "インデックス作成"; SearchButton.IsEnabled = true; }
     }
 
     void SetInitialSize()
@@ -110,7 +150,7 @@ public sealed partial class MainWindow : Window
         DrainResults(current, 500);
         if (running)
         {
-            string message = Spinner[spinnerIndex++ % Spinner.Length] + " 検索中...";
+            string message = Spinner[spinnerIndex++ % Spinner.Length] + (indexing ? " インデックス作成中..." : " 検索中...");
             StatusText.Text = message;
             ProgressState.Text = message;
         }
@@ -171,22 +211,51 @@ public sealed partial class MainWindow : Window
         Regex? regex = null;
         try { if (RegexCheck.IsChecked == true) regex = new Regex(query, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1)); }
         catch (ArgumentException ex) { Status("正規表現が正しくありません: " + ex.Message, true); return; }
-        ExclusionRule[] excluded = ExcludedList.Items.OfType<ListViewItem>().Select(x => new ExclusionRule((string)x.Tag)).ToArray();
+        string[] ruleValues = ExcludedList.Items.OfType<ListViewItem>().Select(x => (string)x.Tag).ToArray();
+        ExclusionRule[] excluded = ruleValues.Select(x => new ExclusionRule(x)).ToArray();
         HashSet<string> names = new(presetChecks.Where(x => x.IsChecked == true).Select(x => (string)x.Content), StringComparer.OrdinalIgnoreCase);
+        string exclusions = ExclusionSignature(ruleValues, names);
         bool contents = ContentSearch.IsOn; CancellationTokenSource cancellation = new(); searchCancellation = cancellation;
+        FileIndex? index = fileIndex;
+        bool useIndex = index is not null && index.Exclusions == exclusions && string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), index.Root, StringComparison.OrdinalIgnoreCase);
         SearchProgress current = new(); progress = current; spinnerIndex = 0; searchWatch = Stopwatch.StartNew();
-        SearchButtonLabel.Text = "キャンセル"; SearchIcon.Visibility = Visibility.Collapsed; allResults.Clear(); displayedResults.Clear(); sortColumn = ""; UpdateHeaders(); statusTimer.Stop(); UpdateProgress(true); progressTimer.Start();
+        SearchButtonLabel.Text = "キャンセル"; SearchIcon.Visibility = Visibility.Collapsed; IndexButton.IsEnabled = false; allResults.Clear(); displayedResults.Clear(); sortColumn = ""; UpdateHeaders(); statusTimer.Stop(); UpdateProgress(true); progressTimer.Start();
         try
         {
-            int skipped = await Task.Run(() => Search(root, query, regex, contents, excluded, names, current, cancellation.Token));
+            int skipped = await Task.Run(() => useIndex ? SearchIndex(index!, query, regex, contents, excluded, names, current, cancellation.Token) : Search(root, query, regex, contents, excluded, names, current, cancellation.Token));
             DrainResults(current, int.MaxValue);
             ProgressState.Text = "検索完了";
-            Status($"検索完了: {allResults.Count:N0} 件  ({searchWatch.Elapsed.TotalSeconds:F2} 秒)" + (skipped > 0 ? $"  読み取れなかった項目: {skipped:N0} 件" : ""), skipped > 0);
+            Status($"検索完了: {allResults.Count:N0} 件  ({searchWatch.Elapsed.TotalSeconds:F2} 秒)  {(useIndex ? "インデックス使用" : "通常走査")}" + (skipped > 0 ? $"  読み取れなかった項目: {skipped:N0} 件" : ""), skipped > 0);
         }
         catch (OperationCanceledException) { ProgressState.Text = "キャンセル"; Status("検索をキャンセルしました。"); }
         catch (RegexMatchTimeoutException) { ProgressState.Text = "エラー"; Status("正規表現の処理がタイムアウトしました。検索条件を見直してください。", true); }
         catch (Exception ex) { ProgressState.Text = "エラー"; Status("検索できません: " + ex.Message, true); }
-        finally { progressTimer.Stop(); searchWatch.Stop(); DrainResults(current, int.MaxValue); UpdateProgress(false); searchCancellation = null; cancellation.Dispose(); SearchButtonLabel.Text = "検索"; SearchIcon.Visibility = Visibility.Visible; }
+        finally { progressTimer.Stop(); searchWatch.Stop(); DrainResults(current, int.MaxValue); UpdateProgress(false); searchCancellation = null; cancellation.Dispose(); SearchButtonLabel.Text = "検索"; SearchIcon.Visibility = Visibility.Visible; IndexButton.IsEnabled = true; }
+    }
+    static int SearchIndex(FileIndex index, string query, Regex? regex, bool contents, ExclusionRule[] excluded, HashSet<string> names, SearchProgress progress, CancellationToken token)
+    {
+        bool Match(string text) => regex is null ? text.Contains(query, StringComparison.OrdinalIgnoreCase) : regex.IsMatch(text);
+        Dictionary<string, bool> allowed = new(StringComparer.OrdinalIgnoreCase);
+        bool Allowed(string directory)
+        {
+            if (allowed.TryGetValue(directory, out bool value)) return value;
+            if (string.Equals(directory, index.Root, StringComparison.OrdinalIgnoreCase)) value = !excluded.Any(x => x.Matches(index.Root, directory));
+            else { string? parent = Path.GetDirectoryName(directory); value = parent is not null && Allowed(parent) && !names.Contains(Path.GetFileName(directory)) && !excluded.Any(x => x.Matches(index.Root, directory)); }
+            allowed[directory] = value; Interlocked.Increment(ref progress.Folders); return value;
+        }
+        int skipped = 0;
+        foreach (SearchResult file in index.Files)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!Allowed(file.Folder)) continue;
+            Volatile.Write(ref progress.Location, file.Folder); Interlocked.Increment(ref progress.Files);
+            try
+            {
+                if (contents ? FileMatches(file.Path, Match, token) : Match(file.Name)) { progress.Pending.Enqueue(file); Interlocked.Increment(ref progress.Matches); }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { skipped++; Interlocked.Increment(ref progress.Skipped); }
+        }
+        return skipped;
     }
     static int Search(string root, string query, Regex? regex, bool contents, ExclusionRule[] excluded, HashSet<string> names, SearchProgress progress, CancellationToken token)
     {
